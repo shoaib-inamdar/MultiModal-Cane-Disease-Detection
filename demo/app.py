@@ -166,6 +166,17 @@ _effnet = _load_image_only(
 models["EfficientNet-B3\n(Image-only)"] = _effnet
 model_params["EfficientNet-B3\n(Image-only)"] = 10_702_380
 
+# Which models have meaningful MC-Dropout uncertainty
+# ResNet50 and EfficientNet-B3 have near-zero dropout → uncertainty is always 0.00
+# → showing it is MISLEADING (overconfident robot, not calibrated model)
+_UNCERTAINTY_CAPABLE = {
+    "SugarcaneAI\n(CrossAttn)": True,
+    "Concat Fusion\n(Swin-T + Meta)": True,
+    "Student\n(MobileNetV3)": True,
+    "ResNet50\n(Image-only)": False,
+    "EfficientNet-B3\n(Image-only)": False,
+}
+
 cam_engine = GradCAMPlusPlus(_crossattn)
 print(f"All 5 models loaded on {device}.")
 
@@ -196,8 +207,16 @@ def _model_card(
     probs: list[float],
     params: int,
     elapsed_ms: float,
+    show_uncertainty: bool = True,
 ) -> str:
     color = "#22c55e" if disease == "Healthy" else "#ef4444"
+    low_conf_warning = (
+        "<div style='background:#78350f22;border:1px solid #d9770644;border-radius:6px;"
+        "padding:6px 10px;font-size:11px;color:#fbbf24;margin-bottom:8px'>"
+        "⚠️ Low confidence — prediction may be unreliable</div>"
+        if confidence < 0.60
+        else ""
+    )
     bar_items = "".join(
         f"""<div style='display:flex;align-items:center;gap:6px;margin:3px 0'>
               <span style='width:110px;font-size:12px;color:#94a3b8'>{CLASS_NAMES[i]}</span>
@@ -225,6 +244,22 @@ def _model_card(
             )
         )
     )
+    # Uncertainty block — only shown for models with meaningful MC-Dropout
+    if show_uncertainty:
+        unc_html = (
+            f"<div style='text-align:center'>"
+            f"<div style='color:#f59e0b;font-size:26px;font-weight:800'>"
+            f"{uncertainty * 1000:.2f}<span style='font-size:14px'>×10⁻³</span></div>"
+            f"<div style='color:#475569;font-size:11px'>Uncertainty (MC-Dropout)</div>"
+            f"</div>"
+        )
+    else:
+        unc_html = (
+            "<div style='text-align:center'>"
+            "<div style='color:#334155;font-size:18px;font-weight:600'>N/A</div>"
+            "<div style='color:#334155;font-size:11px'>No MC-Dropout</div>"
+            "</div>"
+        )
     return f"""
     <div style='background:#0f172a;border:1px solid #1e293b;border-radius:12px;
                 padding:16px;font-family:Inter,sans-serif;height:100%'>
@@ -234,16 +269,14 @@ def _model_card(
         <span style='color:#475569;font-size:11px'>{params / 1e6:.1f}M params · {elapsed_ms:.0f}ms</span>
       </div>
       <div style='color:{color};font-size:22px;font-weight:700;margin-bottom:4px'>{disease}</div>
-      <div style='color:#94a3b8;font-size:12px;margin-bottom:12px'>{DISEASE_INFO[disease]}</div>
+      <div style='color:#94a3b8;font-size:12px;margin-bottom:8px'>{DISEASE_INFO[disease]}</div>
+      {low_conf_warning}
       <div style='display:flex;gap:16px;margin-bottom:12px'>
         <div style='text-align:center'>
           <div style='color:{color};font-size:26px;font-weight:800'>{confidence * 100:.1f}%</div>
           <div style='color:#475569;font-size:11px'>Confidence</div>
         </div>
-        <div style='text-align:center'>
-          <div style='color:#f59e0b;font-size:26px;font-weight:800'>{uncertainty * 1000:.2f}<span style='font-size:14px'>×10⁻³</span></div>
-          <div style='color:#475569;font-size:11px'>Uncertainty</div>
-        </div>
+        {unc_html}
       </div>
       <div style='border-top:1px solid #1e293b;padding-top:10px'>{bar_items}</div>
     </div>"""
@@ -264,8 +297,15 @@ def diagnose_all(image, temperature, humidity, soil_moisture, rainfall):
 
     cards = {}
     for name, mdl in models.items():
+        has_uncertainty = _UNCERTAINTY_CAPABLE.get(name, False)
+        # Image-only models: use 1 pass (no meaningful dropout variance)
+        # Multimodal models: use 30 passes for real MC-Dropout uncertainty
+        num_passes = 30 if has_uncertainty else 1
+
         t0 = time.perf_counter()
-        result = mc_predict(mdl, img_tensor, meta_tensor, device=device, num_passes=30)
+        result = mc_predict(
+            mdl, img_tensor, meta_tensor, device=device, num_passes=num_passes
+        )
         elapsed = (time.perf_counter() - t0) * 1000
 
         disease = CLASS_NAMES[result["pred_class"]]
@@ -277,6 +317,7 @@ def diagnose_all(image, temperature, humidity, soil_moisture, rainfall):
             result["mean_probs"].tolist(),
             model_params[name],
             elapsed,
+            show_uncertainty=has_uncertainty,
         )
 
     # Grad-CAM++ from CrossAttn only
