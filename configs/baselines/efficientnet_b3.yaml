@@ -1,0 +1,11 @@
+experiment_name: "efficientnet_b3_baseline"
+model:
+  backbone: "efficientnet_b3"
+  pretrained: true
+  num_classes: 4
+data:
+  num_classes: 4
+  batch_size: 32
+training:
+  num_epochs: 20
+  learning_rate: 1e-4
